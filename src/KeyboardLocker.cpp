@@ -2,6 +2,7 @@
 #include <iostream>
 #include <algorithm>
 #include <memory>
+#include <thread>
 #include <vector>
 #include <winsock2.h>
 #include <windows.h>
@@ -142,6 +143,7 @@ void setLocked(bool lockKeyboard) {
 
 	if (changed) {
 		// play SFX
+		// TODO sound doesn't play when on bluetooth after no other sound has played for ~15s - playing other sound then playing this sound works
 		PlaySound(MAKEINTRESOURCE(lockStatus ? LOCK_SFX : UNLOCK_SFX), GetModuleHandle(nullptr), SND_RESOURCE | SND_ASYNC);
 	}
 
@@ -225,37 +227,44 @@ int main(int argc, char **argv) {
 
 	initialized = true;
 
-	while (running) {
-		tray.pump();
+	// run zmq poller in new thread; this is needed because the poller blocks.
+	// could also have zpoller_wait not block, but that gives high CPU usage
+	std::thread pollThread([&]() {
+		while (running) {
+			// check for messages via poller
+			void *socket = zpoller_wait(poller, -1);
+			if (socket == inSocket) {
+				char *command;
+				char *state;
+				if (zstr_recvx(socket, &command, &state, NULL) > -1) {
+					if (strcmp(command, "ChangeKeyboardLockState") == 0) {
+						// set locked depending on state, which can be Toggle, Enable, or Disable, using a ternary operator
+						setLocked(strcmp(state, "Toggle") == 0 ? !lockStatus : strcmp(state, "Enable") == 0);
+					}
 
-		// check for messages via poller
-		void *socket = zpoller_wait(poller, 0);
-		if (socket == inSocket) {
-			char *command;
-			char *state;
-			if (zstr_recvx(socket, &command, &state, NULL) > -1) {
-				if (strcmp(command, "ChangeKeyboardLockState") == 0) {
-					// set locked depending on state, which can be Toggle, Enable, or Disable, using a ternary operator
-					setLocked(strcmp(state, "Toggle") == 0 ? !lockStatus : strcmp(state, "Enable") == 0);
+					zstr_free(&command);
+					zstr_free(&state);
 				}
 
-				zstr_free(&command);
-				zstr_free(&state);
+				zstr_send(inSocket, "OK");
 			}
-
-			zstr_send(inSocket, "OK");
-		}
-		else if (socket == outSocket) {
-			char *msg = zstr_recv(socket);
+			else if (socket == outSocket) {
+				char *msg = zstr_recv(socket);
 
 #if DEBUG
-			// log reply message
-			std::cout << "Reply: " << msg << std::endl;
+				// log reply message
+				std::cout << "Reply: " << msg << std::endl;
 #endif
 
-			zstr_free(&msg);
+				zstr_free(&msg);
+			}
 		}
-	}
+	});
+	// detach thead so it can run in the background; this is ok since it will exit on its own when running is set to false
+	pollThread.detach();
+
+	// run tray event loop; blocks until exit
+	tray.run();
 
 	// clean up
 	zpoller_destroy(&poller);
