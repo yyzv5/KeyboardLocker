@@ -1,13 +1,17 @@
 // https://www.unknowncheats.me/forum/c-and-c-/83707-setwindowshookex-example.html
+// websocketpp/asio must come before windows.h to avoid winsock2 redefinition conflicts
+#include <websocketpp/config/asio_no_tls.hpp>
+#include <websocketpp/server.hpp>
 #include <iostream>
 #include <algorithm>
+#include <atomic>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
-#include <winsock2.h>
 #include <windows.h>
 #include <tray.hpp>
-#include <czmq.h>
 
 #define DEBUG false
 #define UNLOCK_STR "UNLOCK"
@@ -24,15 +28,20 @@
 std::vector<int> KEY_WHITELIST = {
     VK_VOLUME_MUTE, VK_VOLUME_DOWN, VK_VOLUME_UP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MEDIA_PLAY_PAUSE};
 
+typedef websocketpp::server<websocketpp::config::asio> WsServer;
+typedef websocketpp::connection_hdl ConnHdl;
+
 // globals
 bool running = true;
 HHOOK hook = NULL;
-bool initialized = false;
-bool lockStatus = false;
+std::atomic<bool> initialized{false};
+std::atomic<bool> lockStatus{false};
 int disableStrCount = 0;
 int activeModifierKeys = 0;
 bool lockKeybindPressed = false;
-zsock_t *outSocket = NULL;
+WsServer wsServer;
+std::set<ConnHdl, std::owner_less<ConnHdl>> wsClients;
+std::mutex wsClientsMutex;
 Tray::Tray *trayPtr;
 std::shared_ptr<Tray::Label> trayTitleLabelPtr;
 std::shared_ptr<Tray::Toggle> trayMainTogglePtr;
@@ -147,11 +156,19 @@ void setLocked(bool lockKeyboard) {
 		PlaySound(MAKEINTRESOURCE(lockStatus ? LOCK_SFX : UNLOCK_SFX), GetModuleHandle(nullptr), SND_RESOURCE | SND_ASYNC);
 	}
 
-	if (changed || !initialized) {
-		// update publisher if it exists
-		if (outSocket != NULL) {
-			zstr_sendx(outSocket, "ChangeKeyboardLockState", lockStatus ? "true" : "false", NULL);
-		}
+	if (changed && initialized) {
+		bool locked = lockStatus.load();
+		asio::post(wsServer.get_io_service(), [locked]() {
+			std::lock_guard<std::mutex> guard(wsClientsMutex);
+			std::string msg = locked ? "locked" : "unlocked";
+			for (auto &hdl : wsClients) {
+				try {
+					wsServer.send(hdl, msg, websocketpp::frame::opcode::text);
+				}
+				catch (...) {
+				}
+			}
+		});
 	}
 
 #if DEBUG
@@ -171,45 +188,44 @@ int main(int argc, char **argv) {
 	// set up keyboard hook
 	hook = SetWindowsHookEx(WH_KEYBOARD_LL, keyboardHookCallback, NULL, 0);
 
-	// parse args until -p or --port is found, then read next arg as 2 comma-separated port numbers
-	int outPort = DEF_PORT;
-	int inPort = -1;
+	// parse args until -p or --port is found, then read next arg as port number
+	int port = DEF_PORT;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--port") == 0) {
 			if (i + 1 < argc) {
-				char *portStr = argv[i + 1];
-				char *port2Str = strchr(portStr, ',');
-				if (port2Str != NULL) {
-					*port2Str = '\0';
-					port2Str++;
-					inPort = atoi(port2Str);
-				}
-				outPort = atoi(portStr);
+				port = atoi(argv[i + 1]);
 			}
 			break;
 		}
 	}
 
-	if (inPort == -1)
-		inPort = outPort + 1;
-
-	// create output socket on port outPort
-	outSocket = zsock_new(ZMQ_REQ);
-	int rc = zsock_connect(outSocket, "tcp://localhost:%d", outPort);
-	assert(rc == 0);
-
-#if DEBUG
-	std::cout << "Input socket created on port " << outPort << std::endl;
-#endif
-
-	// create input socket on port inPort
-	zsock_t *inSocket = zsock_new(ZMQ_REP);
-	rc = zsock_bind(inSocket, "tcp://localhost:%d", inPort);
-	assert(rc == inPort);
-
-#if DEBUG
-	std::cout << "Output socket created on port " << inPort << std::endl;
-#endif
+	// configure WebSocket server (handlers only — listening starts after tray is ready)
+	wsServer.clear_access_channels(websocketpp::log::alevel::all);
+	wsServer.clear_error_channels(websocketpp::log::elevel::all);
+	wsServer.init_asio();
+	wsServer.set_reuse_addr(true);
+	wsServer.set_open_handler([](ConnHdl hdl) {
+		std::lock_guard<std::mutex> guard(wsClientsMutex);
+		wsClients.insert(hdl);
+		try {
+			wsServer.send(hdl, lockStatus.load() ? "locked" : "unlocked", websocketpp::frame::opcode::text);
+		}
+		catch (...) {
+		}
+	});
+	wsServer.set_close_handler([](ConnHdl hdl) {
+		std::lock_guard<std::mutex> guard(wsClientsMutex);
+		wsClients.erase(hdl);
+	});
+	wsServer.set_message_handler([](ConnHdl hdl, WsServer::message_ptr msg) {
+		std::string cmd = msg->get_payload();
+		if (cmd == "lock")
+			setLocked(true);
+		else if (cmd == "unlock")
+			setLocked(false);
+		else if (cmd == "toggle")
+			setLocked(!lockStatus.load());
+	});
 
 	Tray::Tray tray("Keyboard Locker", unlockedIcon);
 	trayPtr = &tray;
@@ -222,54 +238,24 @@ int main(int argc, char **argv) {
 	trayMainTogglePtr->setDefault();
 	setLocked(false);
 
-	// set up poller for both in and out sockets
-	zpoller_t *poller = zpoller_new(inSocket, outSocket, NULL);
-
+	// start WebSocket server now that tray and state are fully initialized
 	initialized = true;
-
-	// run zmq poller in new thread; this is needed because the poller blocks.
-	// could also have zpoller_wait not block, but that gives high CPU usage
-	std::thread pollThread([&]() {
-		while (running) {
-			// check for messages via poller
-			void *socket = zpoller_wait(poller, -1);
-			if (socket == inSocket) {
-				char *command;
-				char *state;
-				if (zstr_recvx(socket, &command, &state, NULL) > -1) {
-					if (strcmp(command, "ChangeKeyboardLockState") == 0) {
-						// set locked depending on state, which can be Toggle, Enable, or Disable, using a ternary operator
-						setLocked(strcmp(state, "Toggle") == 0 ? !lockStatus : strcmp(state, "Enable") == 0);
-					}
-
-					zstr_free(&command);
-					zstr_free(&state);
-				}
-
-				zstr_send(inSocket, "OK");
-			}
-			else if (socket == outSocket) {
-				char *msg = zstr_recv(socket);
+	wsServer.listen(port);
+	wsServer.start_accept();
 
 #if DEBUG
-				// log reply message
-				std::cout << "Reply: " << msg << std::endl;
+	std::cout << "WebSocket server listening on port " << port << std::endl;
 #endif
 
-				zstr_free(&msg);
-			}
-		}
-	});
-	// detach thead so it can run in the background; this is ok since it will exit on its own when running is set to false
-	pollThread.detach();
+	std::thread wsThread([]() { wsServer.run(); });
+	wsThread.detach();
 
 	// run tray event loop; blocks until exit
 	tray.run();
 
 	// clean up
-	zpoller_destroy(&poller);
-	zsock_destroy(&inSocket);
-	zsock_destroy(&outSocket);
+	wsServer.stop_listening();
+	wsServer.stop();
 	UnhookWindowsHookEx(hook);
 
 #if DEBUG

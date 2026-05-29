@@ -2,3 +2,4 @@ lib/*.dll
 /.cache
 /tests
 /build
+/vcpkg_installed
