@@ -12,11 +12,18 @@ find_package(asio CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 
 # set up Keyboardlocker.exe target
-add_executable(KeyboardLocker)
+# WIN32 keeps the executable in the GUI subsystem so launching it does not
+# create a console window
+add_executable(KeyboardLocker WIN32)
 target_sources(KeyboardLocker PRIVATE src/KeyboardLocker.cpp res/KeyboardLocker.rc)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/vendor/traypp ${CMAKE_CURRENT_BINARY_DIR}/traypp)
 target_link_libraries(KeyboardLocker PRIVATE websocketpp::websocketpp asio::asio Threads::Threads tray winmm.lib ws2_32.lib mswsock.lib)
 target_compile_definitions(KeyboardLocker PRIVATE ASIO_STANDALONE _WEBSOCKETPP_CPP11_THREAD_)
+
+# produce a standalone executable with the MinGW toolchain
+if(MINGW)
+    target_link_options(KeyboardLocker PRIVATE -static)
+endif()
 
 target_compile_features(KeyboardLocker PUBLIC cxx_std_17)
 set_target_properties(KeyboardLocker PROPERTIES CMAKE_CXX_STANDARD 17)
